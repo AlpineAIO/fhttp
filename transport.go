@@ -594,6 +594,7 @@ func (t *Transport) roundTrip(req *Request) (*Response, error) {
 			t.setReqCanceler(cancelKey, nil) // not cancelable with CancelRequest
 			resp, err = pconn.alt.RoundTrip(req)
 		} else {
+			treq.Header.Del(PHeaderOrderKey)
 			resp, err = pconn.roundTrip(treq)
 		}
 		if err == nil {
@@ -1538,12 +1539,12 @@ func (pconn *persistConn) addTLS(name string, trace *httptrace.ClientTrace) erro
 	var tlsConn *tls.UConn
 
 	if pconn.t.GetTlsClientHelloSpec != nil {
-		tlsConn = tls.UClient(plainConn, cfg, tls.HelloCustom, false, false)
+		tlsConn = tls.UClient(plainConn, cfg, tls.HelloCustom, false, false, true)
 		if err := tlsConn.ApplyPreset(pconn.t.GetTlsClientHelloSpec()); err != nil {
 			return err
 		}
 	} else {
-		tlsConn = tls.UClient(plainConn, cfg, tls.HelloGolang, false, false)
+		tlsConn = tls.UClient(plainConn, cfg, tls.HelloGolang, false, false, true)
 	}
 
 	errc := make(chan error, 2)
