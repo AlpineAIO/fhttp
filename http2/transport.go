@@ -1091,12 +1091,18 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	body := req.Body
 	contentLen := actualContentLength(req)
 	hasBody := contentLen != 0
-	requestedGzip := cc.requestGzip(req)
+	verbatim := verbatimOf(req)
+	requestedGzip := verbatim == nil && cc.requestGzip(req)
 
 	// we send: HEADERS{1}, CONTINUATION{0,} + DATA{0,} (DATA is
 	// sent by writeRequestBody below, along with any Trailers,
 	// again in form HEADERS{1}, CONTINUATION{0,})
-	hdrs, err := cc.encodeHeaders(req, requestedGzip, trailers, contentLen)
+	var hdrs []byte
+	if verbatim != nil {
+		hdrs, err = cc.encodeVerbatim(verbatim.Fields)
+	} else {
+		hdrs, err = cc.encodeHeaders(req, requestedGzip, trailers, contentLen)
+	}
 	if err != nil {
 		cc.mu.Unlock()
 		return nil, false, err
@@ -1120,7 +1126,12 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 
 	cc.wmu.Lock()
 	endStream := !hasBody && !hasTrailers
-	werr := cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
+	var prio *PriorityParam
+	if verbatim != nil && verbatim.Stream != nil {
+		p := verbatim.Stream(cc, cs.ID)
+		prio = &p
+	}
+	werr := cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs, prio)
 	cc.wmu.Unlock()
 	traceWroteHeaders(cs.trace)
 	cc.mu.Unlock()
@@ -1283,9 +1294,12 @@ func (cc *ClientConn) awaitOpenSlotForRequest(req *http.Request) error {
 	}
 }
 
-// requires cc.wmu be held
-func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
-	headerPriority := cc.t.HeaderPriority
+// requires cc.wmu be held. A nil prio means the Transport's HeaderPriority.
+func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte, prio *PriorityParam) error {
+	headerPriority := prio
+	if headerPriority == nil {
+		headerPriority = cc.t.HeaderPriority
+	}
 	if headerPriority == nil {
 		headerPriority = &PriorityParam{
 			Exclusive: true,
@@ -1480,7 +1494,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 	// Two ways to send END_STREAM: either with trailers, or
 	// with an empty DATA frame.
 	if len(trls) > 0 {
-		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls)
+		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls, nil)
 	} else {
 		err = cc.fr.WriteData(cs.ID, true, nil)
 	}
@@ -2151,6 +2165,11 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		return nil, nil
 	}
 
+	verbatim := verbatimOf(cs.req)
+	if verbatim != nil {
+		verbatim.ResponseFields = append([]hpack.HeaderField(nil), f.Fields...)
+	}
+
 	streamEnded := f.StreamEnded()
 	isHead := cs.req.Method == "HEAD"
 	if !streamEnded || isHead {
@@ -2183,7 +2202,9 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 	res.Body = transportResponseBody{cs: cs, transportConnFlow: transportConnFlow}
 	go cs.awaitRequestCancel(cs.req)
 
-	res.Body = http.DecompressBody(res)
+	if verbatim == nil {
+		res.Body = http.DecompressBody(res)
+	}
 	return res, nil
 }
 
